@@ -11,7 +11,7 @@ fastcount — an incredibly fast, incredibly useless counter written in Rust, wi
 - [Features](#features)
 - [Example Output](#example-output)
 - [How It Works](#how-it-works)
-- [Testing Conditions](#testing-conditions)
+- [System Info](#system-info)
 
 ## Quick Start
 - **Via Nix**
@@ -196,6 +196,6 @@ MISC
 EXIT CODES: 0 = counted successfully  2 = invalid option value
 ```
 
-## Testing Conditions
+## System Info
 
-https://gist.github.com/CallMeAlphabet/4b7022c4b1a8849e6943526de6a23582
+https://alphabet.is-a.dev/uses
