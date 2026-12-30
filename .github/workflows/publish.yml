@@ -51,6 +51,6 @@ jobs:
           cargo install --force --locked "fastcount@$RELEASE_VERSION" --root "$RUNNER_TEMP/smoke-root"
           BIN="$RUNNER_TEMP/smoke-root/bin/fastcount"
           "$BIN" -v | grep -F "$RELEASE_VERSION"
-          test "$("$BIN" -c 1000000 -t 2 -q | cut -d' ' -f1)" = 1000000
+          test "$("$BIN" -c 1000000 -q | cut -d' ' -f1)" = 1000000
           echo "Published artifact verified: fastcount $RELEASE_VERSION"
           echo "Next: yank 0.2.14 with a yank-capable token, then verify a cold default install."

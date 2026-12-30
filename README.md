@@ -42,18 +42,22 @@ fastcount
 
 ## Benchmarks
 
-The fastcount result is a Hyperfine wall-clock mean from 2 runs with 2 threads. The Bash and Python rows are linear estimates with their measured bases shown explicitly.
+The fastcount row is the tool's own internal timing for the whole target, which excludes process startup by design. The Bash and Python rows are linear extrapolations from the small targets actually run, with those measured bases shown explicitly.
 
 | Target | Tool | Time | Basis |
 |---:|---|---:|---|
-| 5000000000 | fastcount 0.2.3 | **5.2 ± 4.8 ms** | Measured |
-| 5000000000 | Python 3.13.16 | 440.3744 s | 50 × the measured 100,000,000-target time of 8.807488 s |
-| 5000000000 | Bash 5.2.37 | 7184.835 s | 5000 × the measured 1,000,000-target time of 1.436967 s |
+| 100000000000 | fastcount 0.3.0 | **10.0633 ns** | Self-timed, 43 cycles |
+| 100000000000 | Python 3.13.16 | 1064.90 s (17.75 min) | 10,000 × the measured 10,000,000-target time of 0.106490 s |
+| 100000000000 | Bash 5.2.37 | 32655 s (9.07 h) | 100,000 × the measured 1,000,000-target time of 0.326550 s |
 
-Reproduce the fastcount measurement with Hyperfine:
+Reproduce each row:
 
 ```bash
-hyperfine --shell=none --warmup 0 --runs 2   './target/release/fastcount -c 5000000000 -t 2 -q'
+./target/release/fastcount -c 100000000000
+
+time python3 -c 'for i in range(10000000): pass'
+
+time bash -c 'for i in $(seq 1 1000000); do :; done'
 ```
 
 ## Uninstall
@@ -71,7 +75,7 @@ fastcount
 
 fastcount --count-to 100000000
 
-fastcount -c 100000000 -t 1
+fastcount -c 100000000 -u cycles
 
 fastcount -h
 fastcount -v
@@ -82,8 +86,8 @@ fastcount -v
 ```bash
 fastcount -c 1000 -r 500
 
-fastcount -c 500000000 -t 1
-fastcount -c 500000000 -t $(nproc)
+fastcount -c 500000000
+fastcount -c 500000000 -q -u cycles
 
 fastcount -r 1000 -j | jq .value
 
@@ -105,13 +109,13 @@ fastcount --color=always | less -R
 
 ### Parallelism
 
-- `-t, --threads <N>` partitions the range across the main thread and at most `N−1` spawned workers, using atomic handoff instead of per-trial channels
-- `-t 1` bypasses worker creation and reduces the target directly
+- None. `fastcount` runs on one thread, because spawning workers cost more than the constant-time reduction they were handed, and the flag that let you do it is gone.
 
 ### Timing
 
 - Nanosecond-resolution self timing comes from the CPU cycle counter (RDTSC / `cntvct_el0`)
 - Clock calibration uses a measured 50 µs interval, followed by one small warm-up operation before the timed trials
+- The calibration is skipped when it could not affect the output (`-q -u cycles`), which removes 50 µs from every such run
 
 ### Benchmarking
 
@@ -128,55 +132,43 @@ fastcount --color=always | less -R
 
 ```
 ❯ fastcount
-Counted to 1 using 4 threads.
-Time elapsed: 17125 cycles (~6313.1878 ns)
-Calibrated clock: ~2.713 GHz
-Efficiency rating: 1 integer / 6313.1878 ns = blazingly fast
-
-❯ fastcount -t 4 -c 1000000
-Counted to 1000000 using 4 threads.
-Time elapsed: 886512 cycles (~326843.2402 ns)
-Calibrated clock: ~2.712 GHz
-Efficiency rating: 1000000 integers / 326843.2402 ns = blazingly fast
+Counted to 1 using 1 thread.
+Time elapsed: 43 cycles (~10.0272 ns)
+Calibrated clock: ~4.288 GHz
+Efficiency rating: 1 integer / 10.0272 ns = blazingly fast
 
 ❯ fastcount -r 3 -j
-{"trial":0,"result":1,"cycles":184890,"ns":68164.73,"unit":"ns","value":68164.7303}
-{"trial":1,"result":1,"cycles":25438,"ns":9378.41,"unit":"ns","value":9378.4110}
-{"trial":2,"result":1,"cycles":19714,"ns":7268.10,"unit":"ns","value":7268.1026}
-{"target":1,"result":1,"threads":4,"trials":3,"unit":"ns","ghz":2.7124,"min":7268.1026,"mean":28270.4146,"median":9378.4110,"max":68164.7303,"samples":[68164.7303,9378.4110,7268.1026]}
+{"trial":0,"result":1,"cycles":43,"ns":10.03,"unit":"ns","value":10.0293}
+{"trial":1,"result":1,"cycles":43,"ns":10.03,"unit":"ns","value":10.0293}
+{"trial":2,"result":1,"cycles":1,"ns":0.23,"unit":"ns","value":0.2332}
+{"target":1,"result":1,"threads":1,"trials":3,"unit":"ns","ghz":4.2875,"min":0.2332,"mean":6.7639,"median":10.0293,"max":10.0293,"samples":[10.0293,10.0293,0.2332]}
 ```
 
 ## How It Works
 
-1. **Counting core**: every nonempty `[start, end)` partition contributes exactly `end - start`, wrapped in `std::hint::black_box` so the timed call cannot be discarded.
-2. **Parallelism**: the main thread computes the first partition while `N−1` workers reduce the others. Acquire/release atomics publish requests and results, with bounded spinning and yielding under oversubscription.
-3. **Cycle timing**: `RDTSC` on x86_64 or `cntvct_el0` on AArch64 brackets each trial without including process startup in the internal timing value.
-4. **Clock calibration**: a 50 µs measured interval converts cycle counts to nanoseconds.
-5. **Warm up**: one small operation primes the worker handoff before timed trials.
-6. **Output**: repeat trials and JSON samples are written directly into buffers and flushed once.
-7. **Release profile**: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`.
+1. **Counting core**: an empty target contributes nothing and a nonempty `[0, end)` partition contributes exactly `end - start`, wrapped in `std::hint::black_box` so the timed call cannot be discarded.
+2. **Cycle timing**: `RDTSC` on x86_64 or `cntvct_el0` on AArch64 brackets each trial without including process startup in the internal timing value.
+3. **Clock calibration**: a 50 µs measured interval converts cycle counts to nanoseconds, and is skipped entirely when the chosen unit is `cycles` and the output is quiet.
+4. **Warm up**: one small operation primes the counting path before the timed trials.
+5. **Output**: repeat trials and JSON samples are written directly into buffers and flushed once.
+6. **Release profile**: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`.
 
 ### Full Help
 
 ```
-fastcount 0.2.3 - an incredibly fast, incredibly useless counter
+fastcount 0.3.0 - an incredibly fast, incredibly useless counter
 
 Usage:
   fastcount [options]
 
 Counts from 0 up to a target number as fast as physically possible,
-in parallel, with constant-time reduction, then stops, having
-accomplished nothing of consequence considerably faster than it needed to.
+with constant-time reduction, then stops, having accomplished
+nothing of consequence considerably faster than it needed to.
 
 COUNTING
   By default, fastcount counts to 1. Go on, live a little.
 
   -c, --count-to <N>          count to N instead of 1 (must be an integer)
-
-PARALLELISM
-  Range is chunked across threads; each chunk reduced in constant time.
-
-  -t, --threads <N>           threads for parallel counting (default: all cores)
 
 BENCHMARKING
   Repeated trials share one warm-up phase, then are timed independently.

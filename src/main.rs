@@ -2,9 +2,6 @@ use clihelp::{HelpPage, Row, Section};
 use std::hint::black_box;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IsTerminal, Write as IoWrite};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -41,152 +38,10 @@ fn count_range(start: u64, end: u64) -> u64 {
     }
 }
 
-#[repr(align(64))]
-struct WorkerSlot {
-    request: AtomicU64,
-    start: AtomicU64,
-    end: AtomicU64,
-    done: AtomicU64,
-    result: AtomicU64,
-}
-
-struct Worker {
-    slot: Arc<WorkerSlot>,
-}
-
-struct WorkerPool {
-    workers: Vec<Worker>,
-    stop: Arc<AtomicBool>,
-    handles: Vec<thread::JoinHandle<()>>,
-    yield_wait: bool,
-}
-
-impl WorkerPool {
-    fn new(n_threads: usize) -> Self {
-        let yield_wait = n_threads > thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        let mut workers = Vec::with_capacity(n_threads - 1);
-        let mut handles = Vec::with_capacity(n_threads - 1);
-        let stop = Arc::new(AtomicBool::new(false));
-        for _ in 1..n_threads {
-            let slot = Arc::new(WorkerSlot {
-                request: AtomicU64::new(0),
-                start: AtomicU64::new(0),
-                end: AtomicU64::new(0),
-                done: AtomicU64::new(0),
-                result: AtomicU64::new(0),
-            });
-            let worker_slot = Arc::clone(&slot);
-            let worker_stop = Arc::clone(&stop);
-            let handle = thread::spawn(move || {
-                let mut seen = 0u64;
-                let mut spins = 0u32;
-                loop {
-                    let request = worker_slot.request.load(Ordering::Acquire);
-                    if request == seen {
-                        if worker_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !yield_wait {
-                            std::hint::spin_loop();
-                            continue;
-                        }
-                        if spins < 32 {
-                            std::hint::spin_loop();
-                            spins += 1;
-                        } else {
-                            thread::yield_now();
-                            spins = 0;
-                        }
-                        continue;
-                    }
-                    spins = 0;
-                    let start = worker_slot.start.load(Ordering::Relaxed);
-                    let end = worker_slot.end.load(Ordering::Relaxed);
-                    let counted = count_range(start, end);
-                    worker_slot.result.store(counted, Ordering::Relaxed);
-                    worker_slot.done.store(request, Ordering::Release);
-                    seen = request;
-                }
-            });
-            workers.push(Worker { slot });
-            handles.push(handle);
-        }
-        WorkerPool { workers, stop, handles, yield_wait }
-    }
-
-    fn count_to(&self, target: u64) -> u64 {
-        if target == 0 {
-            return 0;
-        }
-        let n = (self.workers.len() + 1).min(target as usize).max(1);
-        let chunk = target.div_ceil(n as u64);
-        let mut active = 0usize;
-        for t in 1..n {
-            let start = t as u64 * chunk;
-            let end = (start + chunk).min(target);
-            if start >= end {
-                break;
-            }
-            let slot = &self.workers[t - 1].slot;
-            let request = slot.request.load(Ordering::Relaxed) + 1;
-            slot.start.store(start, Ordering::Relaxed);
-            slot.end.store(end, Ordering::Relaxed);
-            slot.request.store(request, Ordering::Release);
-            active += 1;
-        }
-        let mut total = count_range(0, chunk.min(target));
-        for worker in self.workers.iter().take(active) {
-            let slot = &worker.slot;
-            let request = slot.request.load(Ordering::Relaxed);
-            let mut spins = 0u32;
-            while slot.done.load(Ordering::Acquire) != request {
-                if !self.yield_wait || spins < 32 {
-                    std::hint::spin_loop();
-                    spins = spins.wrapping_add(1);
-                } else {
-                    thread::yield_now();
-                    spins = 0;
-                }
-            }
-            total += slot.result.load(Ordering::Relaxed);
-        }
-        total
-    }
-}
-
-impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.handles.clear();
-    }
-}
-
-enum Counter {
-    Direct,
-    Spinning(WorkerPool),
-}
-
-impl Counter {
-    fn new(threads: usize) -> Self {
-        if threads <= 1 {
-            Counter::Direct
-        } else {
-            Counter::Spinning(WorkerPool::new(threads))
-        }
-    }
-
-    fn count_to(&self, target: u64) -> u64 {
-        match self {
-            Counter::Direct => count_range(0, target),
-            Counter::Spinning(pool) => pool.count_to(target),
-        }
-    }
-}
-
 #[inline(never)]
-fn time_one_trial(target: u64, counter: &Counter) -> (u64, u64) {
+fn time_one_trial(target: u64) -> (u64, u64) {
     let c0 = cycles();
-    let result = counter.count_to(target);
+    let result = count_range(0, target);
     let c1 = cycles();
     (result, c1 - c0)
 }
@@ -206,12 +61,6 @@ fn row_val(
 fn counting_rows() -> Vec<Row> {
     vec![
         row_val("-c", "--count-to", "<N>", "count to N instead of 1 (must be an integer)"),
-    ]
-}
-
-fn parallelism_rows() -> Vec<Row> {
-    vec![
-        row_val("-t", "--threads", "<N>", "threads for parallel counting (default: all cores)"),
     ]
 }
 
@@ -245,11 +94,6 @@ fn sections() -> Vec<Section> {
             rows: counting_rows(),
         },
         Section {
-            title: "PARALLELISM",
-            note: Some("Range is chunked across threads; each chunk reduced in constant time."),
-            rows: parallelism_rows(),
-        },
-        Section {
             title: "BENCHMARKING",
             note: Some("Repeated trials share one warm-up phase, then are timed independently."),
             rows: benchmarking_rows(),
@@ -273,8 +117,8 @@ pub fn print_help_body(on: bool) {
     .usage("fastcount [options]")
     .blurb(
         "Counts from 0 up to a target number as fast as physically possible,\n\
-         in parallel, with constant-time reduction, then stops, having\n\
-         accomplished nothing of consequence considerably faster than it needed to.",
+         with constant-time reduction, then stops, having accomplished\n\
+         nothing of consequence considerably faster than it needed to.",
     )
     .footer("EXIT CODES: 0 = counted successfully  2 = invalid option value");
 
@@ -285,7 +129,7 @@ pub fn print_help_body(on: bool) {
     print!("{}", page.render(on));
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Unit {
     Ns,
     Us,
@@ -323,7 +167,7 @@ fn parse_unit(v: &str) -> Result<Unit, String> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ColorWhen {
     Auto,
     Always,
@@ -349,7 +193,6 @@ fn use_color(when: ColorWhen) -> bool {
 
 struct Options {
     count_to: u64,
-    threads: usize,
     repeat: u64,
     quiet: bool,
     json: bool,
@@ -359,12 +202,8 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        let default_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         Options {
             count_to: 1,
-            threads: default_threads,
             repeat: 1,
             quiet: false,
             json: false,
@@ -439,10 +278,6 @@ fn parse_args_from(raw: &[String]) -> Result<Options, String> {
                     let v = next_val();
                     opts.count_to = parse_positive_int("--count-to", &v)?;
                 }
-                "threads" => {
-                    let v = next_val();
-                    opts.threads = parse_positive_int("--threads", &v)? as usize;
-                }
                 "repeat" => {
                     let v = next_val();
                     opts.repeat = parse_positive_int("--repeat", &v)?;
@@ -475,10 +310,6 @@ fn parse_args_from(raw: &[String]) -> Result<Options, String> {
                     b'c' => {
                         let v = take_inline_value(arg, bytes, &mut j, raw, &mut i);
                         opts.count_to = parse_positive_int("--count-to", &v)?;
-                    }
-                    b't' => {
-                        let v = take_inline_value(arg, bytes, &mut j, raw, &mut i);
-                        opts.threads = parse_positive_int("--threads", &v)? as usize;
                     }
                     b'r' => {
                         let v = take_inline_value(arg, bytes, &mut j, raw, &mut i);
@@ -538,35 +369,36 @@ fn main() {
     };
 
     let do_color = use_color(opts.color);
-    let ghz = cycles_per_ns();
+    let ghz = if opts.json || opts.unit != Unit::Cycles || !opts.quiet {
+        cycles_per_ns()
+    } else {
+        0.0
+    };
     let unit = opts.unit.label();
-
-    let pool = Counter::new(opts.threads);
 
     let warmup_target = opts.count_to.min(4096).max(1);
     for _ in 0..1 {
-        black_box(pool.count_to(warmup_target));
+        black_box(count_range(0, warmup_target));
     }
 
     if opts.repeat <= 1 {
-        let (result, cyc) = time_one_trial(opts.count_to, &pool);
+        let (result, cyc) = time_one_trial(opts.count_to);
         let ns = cyc as f64 / ghz;
         let val = opts.unit.convert(cyc, ns);
 
         let mut line = if opts.json {
             format!(
-                "{{\"target\":{},\"result\":{},\"threads\":{},\"cycles\":{},\"ns\":{:.2},\"unit\":\"{}\",\"value\":{:.4},\"ghz\":{:.4}}}",
-                opts.count_to, result, opts.threads, cyc, ns, unit, val, ghz
+                "{{\"target\":{},\"result\":{},\"threads\":1,\"cycles\":{},\"ns\":{:.2},\"unit\":\"{}\",\"value\":{:.4},\"ghz\":{:.4}}}",
+                opts.count_to, result, cyc, ns, unit, val, ghz
             )
         } else if opts.quiet {
             format!("{result} {val:.4}{unit}")
         } else {
             let num = |s: String| clihelp::paint(clihelp::Theme::default().flag, &s, do_color);
             format!(
-                "Counted to {} using {} thread{}.\nTime elapsed: {} cycles (~{} {unit})\nCalibrated clock: ~{ghz:.3} GHz\nEfficiency rating: {} integer{} / {val:.4} {unit} = blazingly fast",
+                "Counted to {} using {} thread.\nTime elapsed: {} cycles (~{} {unit})\nCalibrated clock: ~{ghz:.3} GHz\nEfficiency rating: {} integer{} / {val:.4} {unit} = blazingly fast",
                 num(result.to_string()),
-                num(opts.threads.to_string()),
-                if opts.threads == 1 { "" } else { "s" },
+                num("1".to_string()),
                 num(cyc.to_string()),
                 num(format!("{val:.4}")),
                 result,
@@ -587,7 +419,7 @@ fn main() {
     let mut last_result = 0u64;
 
     for trial_idx in 0..opts.repeat {
-        let (result, cyc) = time_one_trial(opts.count_to, &pool);
+        let (result, cyc) = time_one_trial(opts.count_to);
         last_result = result;
         let ns = cyc as f64 / ghz;
         let val = opts.unit.convert(cyc, ns);
@@ -614,8 +446,8 @@ fn main() {
     if opts.json {
         let _ = write!(
             out,
-            "{{\"target\":{},\"result\":{},\"threads\":{},\"trials\":{},\"unit\":\"{}\",\"ghz\":{:.4},\"min\":{:.4},\"mean\":{:.4},\"median\":{:.4},\"max\":{:.4},\"samples\":[",
-            opts.count_to, last_result, opts.threads, opts.repeat, unit, ghz, min, mean, med, max
+            "{{\"target\":{},\"result\":{},\"threads\":1,\"trials\":{},\"unit\":\"{}\",\"ghz\":{:.4},\"min\":{:.4},\"mean\":{:.4},\"median\":{:.4},\"max\":{:.4},\"samples\":[",
+            opts.count_to, last_result, opts.repeat, unit, ghz, min, mean, med, max
         );
         for (i, value) in samples.iter().enumerate() {
             if i != 0 {
@@ -629,11 +461,10 @@ fn main() {
     } else {
         let num = |s: String| clihelp::paint(clihelp::Theme::default().flag, &s, do_color);
         out.push_str(&format!(
-            "Counted to {} across {} trials using {} thread{}.\n",
+            "Counted to {} across {} trials using {} thread.\n",
             num(last_result.to_string()),
             num(opts.repeat.to_string()),
-            num(opts.threads.to_string()),
-            if opts.threads == 1 { "" } else { "s" }
+            num("1".to_string())
         ));
         out.push_str(&format!("  min:    {} {unit}\n", num(format!("{min:.4}"))));
         out.push_str(&format!("  mean:   {} {unit}\n", num(format!("{mean:.4}"))));
@@ -643,4 +474,124 @@ fn main() {
     }
 
     flush_buffer(&out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        let raw: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&raw)
+    }
+
+    #[test]
+    fn defaults_count_to_one() {
+        let o = parse(&[]).unwrap();
+        assert_eq!(o.count_to, 1);
+        assert_eq!(o.repeat, 1);
+        assert!(!o.quiet);
+        assert!(!o.json);
+        assert_eq!(o.unit, Unit::Ns);
+        assert_eq!(o.color, ColorWhen::Auto);
+    }
+
+    #[test]
+    fn short_flag_separate_value() {
+        assert_eq!(parse(&["-c", "5"]).unwrap().count_to, 5);
+    }
+
+    #[test]
+    fn short_flag_inline_value() {
+        assert_eq!(parse(&["-c5"]).unwrap().count_to, 5);
+    }
+
+    #[test]
+    fn long_flag_equals_value() {
+        assert_eq!(parse(&["--count-to=42"]).unwrap().count_to, 42);
+    }
+
+    #[test]
+    fn long_flag_separate_value() {
+        assert_eq!(parse(&["--count-to", "42"]).unwrap().count_to, 42);
+    }
+
+    #[test]
+    fn combined_short_flags() {
+        let o = parse(&["-qj"]).unwrap();
+        assert!(o.quiet);
+        assert!(o.json);
+    }
+
+    #[test]
+    fn thread_flag_is_gone() {
+        assert!(parse(&["-t", "4"]).is_err());
+        assert!(parse(&["-t4"]).is_err());
+        assert!(parse(&["--threads=4"]).is_err());
+        assert!(parse(&["--threads", "4"]).is_err());
+    }
+
+    #[test]
+    fn repeat_flag() {
+        assert_eq!(parse(&["-r", "10"]).unwrap().repeat, 10);
+        assert_eq!(parse(&["-r10"]).unwrap().repeat, 10);
+    }
+
+    #[test]
+    fn unit_flag() {
+        assert_eq!(parse(&["-u", "us"]).unwrap().unit, Unit::Us);
+        assert_eq!(parse(&["-u", "ms"]).unwrap().unit, Unit::Ms);
+        assert_eq!(parse(&["-u", "cycles"]).unwrap().unit, Unit::Cycles);
+        assert!(parse(&["-u", "furlongs"]).is_err());
+    }
+
+    #[test]
+    fn color_flag() {
+        assert_eq!(parse(&["-L", "always"]).unwrap().color, ColorWhen::Always);
+        assert_eq!(parse(&["-Lnever"]).unwrap().color, ColorWhen::Never);
+        assert!(parse(&["-L", "sometimes"]).is_err());
+    }
+
+    #[test]
+    fn positive_int_rejects_non_positive() {
+        assert!(parse(&["-c", "0"]).is_err());
+        assert!(parse(&["-c", "-3"]).is_err());
+        assert!(parse(&["-c", "abc"]).is_err());
+        assert!(parse(&["-r", "0"]).is_err());
+    }
+
+    #[test]
+    fn positional_is_rejected() {
+        assert!(parse(&["5"]).is_err());
+        assert!(parse(&["--count-to", "5", "extra"]).is_err());
+    }
+
+    #[test]
+    fn unknown_option_is_rejected() {
+        assert!(parse(&["-Z"]).is_err());
+        assert!(parse(&["--frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn count_range_is_constant_time() {
+        assert_eq!(count_range(0, 5), 5);
+        assert_eq!(count_range(0, 5_000_000_000), 5_000_000_000);
+        assert_eq!(count_range(5, 5), 0);
+        assert_eq!(count_range(7, 3), 0);
+    }
+
+    #[test]
+    fn unit_conversion() {
+        assert_eq!(Unit::Ns.convert(2_000, 1_000.0), 1_000.0);
+        assert_eq!(Unit::Us.convert(2_000, 1_000.0), 1.0);
+        assert_eq!(Unit::Ms.convert(2_000, 1_000.0), 0.001);
+        assert_eq!(Unit::Cycles.convert(2_000, 1_000.0), 2_000.0);
+    }
+
+    #[test]
+    fn median_odd_and_even() {
+        assert_eq!(median(&[1.0, 2.0, 3.0]), 2.0);
+        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), 2.5);
+        assert_eq!(median(&[7.0]), 7.0);
+    }
 }
